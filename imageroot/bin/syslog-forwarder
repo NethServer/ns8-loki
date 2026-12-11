@@ -73,13 +73,25 @@ logql_stream_selector = ' {node_id=~".+"}'
 if FILTER:
     logql_stream_selector = ' {node_id=~".+",category="' + FILTER + '"}'
 
+TIMESTAMP_FORMAT = '%Y-%m-%dT%H:%M:%S.%fZ'
+# Loki rejects queries longer than 30 days, and large ones hang, so a late start point is caught up one hour at a time
+CATCHUP_WINDOW = timedelta(hours=1)
+
 # Every x seconds execute logcli command and send logs to syslog server
 while True:
     try:
-        # LogCLI command
-        logcli_command = ["logcli", "query", "--limit", "0", "--forward", "--timezone", "UTC", 
+        from_time = datetime.strptime(last_timestamp, TIMESTAMP_FORMAT).replace(tzinfo=timezone.utc)
+        to_time = from_time + CATCHUP_WINDOW
+        catching_up = to_time < datetime.now(timezone.utc)
+
+        # A small batch keeps each Loki response under its 4MB gRPC limit, otherwise logcli hangs
+        logcli_command = ["logcli", "query", "--limit", "0", "--batch", "200", "--forward", "--timezone", "UTC",
                           "--from", last_timestamp, "--no-labels", "-q", "-o", "jsonl", logql_stream_selector]
-        response = subprocess.run(logcli_command, capture_output=True, text=True)
+        if catching_up:
+            logcli_command[-1:-1] = ["--to", to_time.strftime(TIMESTAMP_FORMAT)]
+        response = subprocess.run(logcli_command, capture_output=True, text=True, timeout=300)
+        sent = False
+        send_failed = False
         for log in response.stdout.splitlines():
             try:
                 # Log if stdout contains something new
@@ -134,19 +146,34 @@ while True:
 
                     # Save log timestamp only when socket send succeed
                     last_timestamp = json_object["timestamp"]
+                    sent = True
+            except OSError as exc:
+                print(f"Error on log send: {exc}", file=sys.stderr)
+                send_failed = True
             except Exception as exc:
                 print(f"Error on log format: {exc}", file=sys.stderr)
                 pass
 
-        # Increment timestamp by 1 microsecond to prevent sending the same log multiple times
-        last_timestamp = (datetime.strptime(last_timestamp, '%Y-%m-%dT%H:%M:%S.%fZ') + timedelta(microseconds=1)).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
+        if response.returncode != 0:
+            print(f"logcli query failed (exit code {response.returncode}): {response.stderr.strip()}", file=sys.stderr)
+            catching_up = False
+
+        if catching_up and not send_failed:
+            # The whole window was sent: resume from its end, the --to bound is exclusive
+            last_timestamp = to_time.strftime(TIMESTAMP_FORMAT)
+        elif sent:
+            # Increment timestamp by 1 microsecond to prevent sending the same log multiple times
+            last_timestamp = (datetime.strptime(last_timestamp, TIMESTAMP_FORMAT) + timedelta(microseconds=1)).strftime(TIMESTAMP_FORMAT)
 
         # Write on file the last log sent timestamp
         timestamp_file = open("./syslog_last_timestamp", "w")
         timestamp_file.write(last_timestamp)
         timestamp_file.close()
 
+        if catching_up and not send_failed:
+            continue
+
     except Exception as exc:
         print(f"Error during loop: {exc}", file=sys.stderr)
-    finally:
-        time.sleep(10)
+
+    time.sleep(10)
