@@ -176,6 +176,8 @@ while True:
             except OSError as exc:
                 print(f"Error on log send: {exc}", file=sys.stderr)
                 send_failed = True
+                # Stop here, a later successful send would move the start point past this log
+                break
             except Exception as exc:
                 print(f"Error on log format: {exc}", file=sys.stderr)
                 pass
