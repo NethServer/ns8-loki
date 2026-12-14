@@ -149,7 +149,7 @@ while True:
 
                         # Format message
                         message = "<{pri}>{timestamp} {hostname} {process}[{pid}]: {message}".format(pri=log_pri,
-                                                                                                        timestamp=datetime.strftime(datetime.strptime(json_object["timestamp"], '%Y-%m-%dT%H:%M:%S.%fZ'), '%b %d %H:%M:%S'),
+                                                                                                        timestamp=parse_timestamp(json_object["timestamp"]).strftime('%b %d %H:%M:%S'),
                                                                                                         hostname=line["_HOSTNAME"],
                                                                                                         process=line["SYSLOG_IDENTIFIER"],
                                                                                                         pid=line["_PID"],
@@ -157,7 +157,7 @@ while True:
                     elif FORMAT == "rfc5424":
                         # Format message
                         message = "<{pri}>1 {timestamp} {hostname} {process} {pid} - - {message}".format(pri=log_pri,
-                                                                                                        timestamp=datetime.strptime(json_object["timestamp"], '%Y-%m-%dT%H:%M:%S.%fZ').replace(tzinfo=timezone.utc).isoformat(),
+                                                                                                        timestamp=parse_timestamp(json_object["timestamp"]).isoformat(),
                                                                                                         hostname=line["_HOSTNAME"],
                                                                                                         process=line["SYSLOG_IDENTIFIER"],
                                                                                                         pid=line["_PID"],
