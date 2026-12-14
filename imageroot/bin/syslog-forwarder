@@ -76,12 +76,16 @@ if FILTER:
 TIMESTAMP_FORMAT = '%Y-%m-%dT%H:%M:%S.%fZ'
 # Loki rejects queries longer than 30 days, and large ones hang, so a late start point is caught up one hour at a time
 CATCHUP_WINDOW = timedelta(hours=1)
+# A window that times out is halved down to this size, so one busy hour cannot block the forwarder forever
+MIN_CATCHUP_WINDOW = timedelta(minutes=1)
+LOGCLI_TIMEOUT = 300
+window = CATCHUP_WINDOW
 
 # Every x seconds execute logcli command and send logs to syslog server
 while True:
     try:
         from_time = datetime.strptime(last_timestamp, TIMESTAMP_FORMAT).replace(tzinfo=timezone.utc)
-        to_time = from_time + CATCHUP_WINDOW
+        to_time = from_time + window
         catching_up = to_time < datetime.now(timezone.utc)
 
         # A small batch keeps each Loki response under its 4MB gRPC limit, otherwise logcli hangs
@@ -89,7 +93,12 @@ while True:
                           "--from", last_timestamp, "--no-labels", "-q", "-o", "jsonl", logql_stream_selector]
         if catching_up:
             logcli_command[-1:-1] = ["--to", to_time.strftime(TIMESTAMP_FORMAT)]
-        response = subprocess.run(logcli_command, capture_output=True, text=True, timeout=300)
+        try:
+            response = subprocess.run(logcli_command, capture_output=True, text=True, timeout=LOGCLI_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            window = max(window / 2, MIN_CATCHUP_WINDOW)
+            print(f"logcli query timed out after {LOGCLI_TIMEOUT}s, retrying from {last_timestamp} with a {window} window", file=sys.stderr)
+            continue
         sent = False
         send_failed = False
         for log in response.stdout.splitlines():
@@ -157,6 +166,8 @@ while True:
         if response.returncode != 0:
             print(f"logcli query failed (exit code {response.returncode}): {response.stderr.strip()}", file=sys.stderr)
             catching_up = False
+        else:
+            window = min(window * 2, CATCHUP_WINDOW)
 
         if catching_up and not send_failed:
             # The whole window was sent: resume from its end, the --to bound is exclusive
