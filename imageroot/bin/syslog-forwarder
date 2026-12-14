@@ -8,6 +8,7 @@
 from datetime import datetime, timedelta, timezone
 
 import subprocess
+import re
 import agent
 import json
 import time
@@ -74,6 +75,18 @@ if FILTER:
     logql_stream_selector = ' {node_id=~".+",category="' + FILTER + '"}'
 
 TIMESTAMP_FORMAT = '%Y-%m-%dT%H:%M:%S.%fZ'
+# logcli drops the fraction when it is zero and may print nanoseconds, start_time may carry an offset
+TIMESTAMP_PATTERN = re.compile(r'(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:?\d{2})')
+
+def parse_timestamp(value):
+    match = TIMESTAMP_PATTERN.fullmatch(value.strip())
+    if not match:
+        raise ValueError(f"invalid timestamp {value!r}")
+    base, fraction, zone = match.groups()
+    fraction = (fraction or '').ljust(6, '0')[:6]
+    zone = '+0000' if zone == 'Z' else zone
+    return datetime.strptime(f"{base}.{fraction}{zone}", '%Y-%m-%dT%H:%M:%S.%f%z').astimezone(timezone.utc)
+
 # Loki rejects queries longer than 30 days, and large ones hang, so a late start point is caught up one hour at a time
 CATCHUP_WINDOW = timedelta(hours=1)
 # A window that times out is halved down to this size, so one busy hour cannot block the forwarder forever
@@ -84,7 +97,8 @@ window = CATCHUP_WINDOW
 # Every x seconds execute logcli command and send logs to syslog server
 while True:
     try:
-        from_time = datetime.strptime(last_timestamp, TIMESTAMP_FORMAT).replace(tzinfo=timezone.utc)
+        from_time = parse_timestamp(last_timestamp)
+        last_timestamp = from_time.strftime(TIMESTAMP_FORMAT)
         to_time = from_time + window
         catching_up = to_time < datetime.now(timezone.utc)
 
@@ -174,7 +188,7 @@ while True:
             last_timestamp = to_time.strftime(TIMESTAMP_FORMAT)
         elif sent:
             # Increment timestamp by 1 microsecond to prevent sending the same log multiple times
-            last_timestamp = (datetime.strptime(last_timestamp, TIMESTAMP_FORMAT) + timedelta(microseconds=1)).strftime(TIMESTAMP_FORMAT)
+            last_timestamp = (parse_timestamp(last_timestamp) + timedelta(microseconds=1)).strftime(TIMESTAMP_FORMAT)
 
         # Write on file the last log sent timestamp
         timestamp_file = open("./syslog_last_timestamp", "w")
