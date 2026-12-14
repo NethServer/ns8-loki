@@ -98,6 +98,7 @@ window = CATCHUP_WINDOW
 
 # Every x seconds execute logcli command and send logs to syslog server
 while True:
+    pause = 10
     try:
         from_time = parse_timestamp(last_timestamp)
         last_timestamp = from_time.strftime(TIMESTAMP_FORMAT)
@@ -106,9 +107,8 @@ while True:
 
         # A small batch keeps each Loki response under its 4MB gRPC limit, otherwise logcli hangs
         logcli_command = ["logcli", "query", "--limit", "0", "--batch", "200", "--forward", "--timezone", "UTC",
-                          "--from", last_timestamp, "--no-labels", "-q", "-o", "jsonl", logql_stream_selector]
-        if catching_up:
-            logcli_command[-1:-1] = ["--to", to_time.strftime(TIMESTAMP_FORMAT)]
+                          "--from", last_timestamp, "--to", to_time.strftime(TIMESTAMP_FORMAT),
+                          "--no-labels", "-q", "-o", "jsonl", logql_stream_selector]
         try:
             response = subprocess.run(logcli_command, capture_output=True, text=True, timeout=LOGCLI_TIMEOUT)
         except subprocess.TimeoutExpired:
@@ -181,13 +181,13 @@ while True:
 
         if response.returncode != 0:
             print(f"logcli query failed (exit code {response.returncode}): {response.stderr.strip()}", file=sys.stderr)
-            catching_up = False
         else:
             window = min(window * 2, CATCHUP_WINDOW)
 
-        if catching_up and not send_failed:
+        if catching_up and response.returncode == 0 and not send_failed:
             # The whole window was sent: resume from its end, the --to bound is exclusive
             last_timestamp = to_time.strftime(TIMESTAMP_FORMAT)
+            pause = 0
         elif sent:
             # Increment timestamp by 1 microsecond to prevent sending the same log multiple times
             last_timestamp = (parse_timestamp(last_timestamp) + timedelta(microseconds=1)).strftime(TIMESTAMP_FORMAT)
@@ -197,10 +197,7 @@ while True:
         timestamp_file.write(last_timestamp)
         timestamp_file.close()
 
-        if catching_up and not send_failed:
-            continue
-
     except Exception as exc:
         print(f"Error during loop: {exc}", file=sys.stderr)
 
-    time.sleep(10)
+    time.sleep(pause)
