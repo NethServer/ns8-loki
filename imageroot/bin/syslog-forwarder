@@ -59,7 +59,7 @@ except Exception as exc:
 if START_TIME == '':
     if os.path.exists("./syslog_last_timestamp") and os.path.getsize("./syslog_last_timestamp") > 0:
         with open("./syslog_last_timestamp", "r") as tf:
-            last_timestamp = tf.read()
+            last_timestamp = tf.read().strip()
     else:
         last_timestamp = (datetime.now(timezone.utc)).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
 else:
