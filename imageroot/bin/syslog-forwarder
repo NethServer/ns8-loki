@@ -8,7 +8,6 @@
 from datetime import datetime, timedelta, timezone
 
 import subprocess
-import re
 import agent
 import json
 import time
@@ -74,50 +73,21 @@ logql_stream_selector = ' {node_id=~".+"}'
 if FILTER:
     logql_stream_selector = ' {node_id=~".+",category="' + FILTER + '"}'
 
-TIMESTAMP_FORMAT = '%Y-%m-%dT%H:%M:%S.%fZ'
-# logcli drops the fraction when it is zero and may print nanoseconds, start_time may carry an offset
-TIMESTAMP_PATTERN = re.compile(r'(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:?\d{2})')
-
-def parse_timestamp(value):
-    match = TIMESTAMP_PATTERN.fullmatch(value.strip())
-    if not match:
-        raise ValueError(f"invalid timestamp {value!r}")
-    base, fraction, zone = match.groups()
-    fraction = (fraction or '').ljust(6, '0')[:6]
-    zone = '+0000' if zone == 'Z' else zone
-    return datetime.strptime(f"{base}.{fraction}{zone}", '%Y-%m-%dT%H:%M:%S.%f%z').astimezone(timezone.utc)
-
-# Loki rejects queries longer than 30 days, and large ones hang, so a late start point is caught up one hour at a time
-CATCHUP_WINDOW = timedelta(hours=1)
-# Logs reach Loki a bit late, a window is jumped over only when it ended before this delay
-CATCHUP_MARGIN = timedelta(minutes=5)
-# A window that times out is halved down to this size, so one busy hour cannot block the forwarder forever
-MIN_CATCHUP_WINDOW = timedelta(minutes=1)
-LOGCLI_TIMEOUT = 300
-window = CATCHUP_WINDOW
-
 # Every x seconds execute logcli command and send logs to syslog server
 while True:
-    pause = 10
     try:
-        from_time = parse_timestamp(last_timestamp)
-        last_timestamp = from_time.strftime(TIMESTAMP_FORMAT)
-        now = datetime.now(timezone.utc)
-        to_time = min(from_time + window, now)
-        catching_up = to_time < now - CATCHUP_MARGIN
+        # Loki refuses queries longer than 30 days, so an older start point is moved forward
+        oldest = datetime.now(timezone.utc) - timedelta(days=30)
+        if datetime.strptime(last_timestamp, '%Y-%m-%dT%H:%M:%S.%fZ').replace(tzinfo=timezone.utc) < oldest:
+            print(f"Start point {last_timestamp} is older than 30 days, moved to {oldest.strftime('%Y-%m-%dT%H:%M:%S.%fZ')}", file=sys.stderr)
+            last_timestamp = oldest.strftime('%Y-%m-%dT%H:%M:%S.%fZ')
 
-        # A small batch keeps each Loki response under its 4MB gRPC limit, otherwise logcli hangs
-        logcli_command = ["logcli", "query", "--limit", "0", "--batch", "200", "--forward", "--timezone", "UTC",
-                          "--from", last_timestamp, "--to", to_time.strftime(TIMESTAMP_FORMAT),
-                          "--no-labels", "-q", "-o", "jsonl", logql_stream_selector]
-        try:
-            response = subprocess.run(logcli_command, capture_output=True, text=True, timeout=LOGCLI_TIMEOUT)
-        except subprocess.TimeoutExpired:
-            window = max(window / 2, MIN_CATCHUP_WINDOW)
-            print(f"logcli query timed out after {LOGCLI_TIMEOUT}s, retrying from {last_timestamp} with a {window} window", file=sys.stderr)
-            continue
-        sent = False
-        send_failed = False
+        # LogCLI command
+        logcli_command = ["logcli", "query", "--limit", "0", "--forward", "--timezone", "UTC", 
+                          "--from", last_timestamp, "--no-labels", "-q", "-o", "jsonl", logql_stream_selector]
+        response = subprocess.run(logcli_command, capture_output=True, text=True)
+        if response.returncode != 0:
+            print(f"logcli query failed (exit code {response.returncode}): {response.stderr.strip()}", file=sys.stderr)
         for log in response.stdout.splitlines():
             try:
                 # Log if stdout contains something new
@@ -149,7 +119,7 @@ while True:
 
                         # Format message
                         message = "<{pri}>{timestamp} {hostname} {process}[{pid}]: {message}".format(pri=log_pri,
-                                                                                                        timestamp=parse_timestamp(json_object["timestamp"]).strftime('%b %d %H:%M:%S'),
+                                                                                                        timestamp=datetime.strftime(datetime.strptime(json_object["timestamp"], '%Y-%m-%dT%H:%M:%S.%fZ'), '%b %d %H:%M:%S'),
                                                                                                         hostname=line["_HOSTNAME"],
                                                                                                         process=line["SYSLOG_IDENTIFIER"],
                                                                                                         pid=line["_PID"],
@@ -157,7 +127,7 @@ while True:
                     elif FORMAT == "rfc5424":
                         # Format message
                         message = "<{pri}>1 {timestamp} {hostname} {process} {pid} - - {message}".format(pri=log_pri,
-                                                                                                        timestamp=parse_timestamp(json_object["timestamp"]).isoformat(),
+                                                                                                        timestamp=datetime.strptime(json_object["timestamp"], '%Y-%m-%dT%H:%M:%S.%fZ').replace(tzinfo=timezone.utc).isoformat(),
                                                                                                         hostname=line["_HOSTNAME"],
                                                                                                         process=line["SYSLOG_IDENTIFIER"],
                                                                                                         pid=line["_PID"],
@@ -172,28 +142,12 @@ while True:
 
                     # Save log timestamp only when socket send succeed
                     last_timestamp = json_object["timestamp"]
-                    sent = True
-            except OSError as exc:
-                print(f"Error on log send: {exc}", file=sys.stderr)
-                send_failed = True
-                # Stop here, a later successful send would move the start point past this log
-                break
             except Exception as exc:
                 print(f"Error on log format: {exc}", file=sys.stderr)
                 pass
 
-        if response.returncode != 0:
-            print(f"logcli query failed (exit code {response.returncode}): {response.stderr.strip()}", file=sys.stderr)
-        else:
-            window = min(window * 2, CATCHUP_WINDOW)
-
-        if catching_up and response.returncode == 0 and not send_failed:
-            # The whole window was sent: resume from its end, the --to bound is exclusive
-            last_timestamp = to_time.strftime(TIMESTAMP_FORMAT)
-            pause = 0
-        elif sent:
-            # Increment timestamp by 1 microsecond to prevent sending the same log multiple times
-            last_timestamp = (parse_timestamp(last_timestamp) + timedelta(microseconds=1)).strftime(TIMESTAMP_FORMAT)
+        # Increment timestamp by 1 microsecond to prevent sending the same log multiple times
+        last_timestamp = (datetime.strptime(last_timestamp, '%Y-%m-%dT%H:%M:%S.%fZ') + timedelta(microseconds=1)).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
 
         # Write on file the last log sent timestamp
         timestamp_file = open("./syslog_last_timestamp", "w")
@@ -202,5 +156,5 @@ while True:
 
     except Exception as exc:
         print(f"Error during loop: {exc}", file=sys.stderr)
-
-    time.sleep(pause)
+    finally:
+        time.sleep(10)
