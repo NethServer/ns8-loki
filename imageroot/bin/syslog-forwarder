@@ -78,9 +78,13 @@ while True:
     try:
         # Loki refuses queries longer than 30 days, so an older start point is moved forward
         oldest = datetime.now(timezone.utc) - timedelta(days=30)
-        if datetime.strptime(last_timestamp, '%Y-%m-%dT%H:%M:%S.%fZ').replace(tzinfo=timezone.utc) < oldest:
-            print(f"Start point {last_timestamp} is older than 30 days, moved to {oldest.strftime('%Y-%m-%dT%H:%M:%S.%fZ')}", file=sys.stderr)
-            last_timestamp = oldest.strftime('%Y-%m-%dT%H:%M:%S.%fZ')
+        try:
+            if datetime.strptime(last_timestamp, '%Y-%m-%dT%H:%M:%S.%fZ').replace(tzinfo=timezone.utc) < oldest:
+                print(f"Start point {last_timestamp} is older than 30 days, moved to {oldest.strftime('%Y-%m-%dT%H:%M:%S.%fZ')}", file=sys.stderr)
+                last_timestamp = oldest.strftime('%Y-%m-%dT%H:%M:%S.%fZ')
+        except ValueError:
+            # start_time accepts any format logcli understands, leave it to logcli
+            pass
 
         # LogCLI command
         logcli_command = ["logcli", "query", "--limit", "0", "--forward", "--timezone", "UTC", 
