@@ -62,7 +62,7 @@ severity = {
 if START_TIME == '':
     if os.path.exists("./cloud_log_manager_last_timestamp") and os.path.getsize("./cloud_log_manager_last_timestamp") > 0:
         with open("./cloud_log_manager_last_timestamp", "r") as tf:
-            last_timestamp = tf.read()
+            last_timestamp = tf.read().strip()
     else:
         last_timestamp = (datetime.now(timezone.utc)).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
 else:
@@ -80,10 +80,22 @@ if FILTER:
 
 while True:
     try:
+        # Loki refuses queries longer than 30 days, so an older start point is moved forward
+        oldest = datetime.now(timezone.utc) - timedelta(days=30)
+        try:
+            if datetime.strptime(last_timestamp, '%Y-%m-%dT%H:%M:%S.%fZ').replace(tzinfo=timezone.utc) < oldest:
+                print(f"Start point {last_timestamp} is older than 30 days, moved to {oldest.strftime('%Y-%m-%dT%H:%M:%S.%fZ')}", file=sys.stderr)
+                last_timestamp = oldest.strftime('%Y-%m-%dT%H:%M:%S.%fZ')
+        except ValueError:
+            # start_time accepts any format logcli understands, leave it to logcli
+            pass
+
         # LogCLI command
         logcli_command = ["logcli", "query", "--limit", "2000", "--forward", "--timezone", "UTC", "--from", last_timestamp, "--no-labels", "-q", "-o", "jsonl",
                           logql_stream_selector + '| json identifier="SYSLOG_IDENTIFIER", priority="PRIORITY", message="MESSAGE" | line_format "<{{.priority}}> [{{.node_id}}:{{.module_id}}:{{.identifier}}]: {{.message}}"']
         response = subprocess.run(logcli_command, capture_output=True, text=True, timeout=300)
+        if response.returncode != 0:
+            print(f"logcli query failed (exit code {response.returncode}): {response.stderr.strip()}", file=sys.stderr)
 
         last_timestamp_changed = False
 
